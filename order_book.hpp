@@ -5,7 +5,7 @@
 #include <iostream>
 #include <list>
 #include <map>
-#include <unordered_map>
+#include <vector>
 
 enum class Side { BUY, SELL };
 enum class OrderType { LIMIT, MARKET };
@@ -24,12 +24,22 @@ private:
     std::map<int64_t, std::list<Order>> asks_;
 
     struct OrderLocation {
-        Side side;
-        int64_t price;
-        std::list<Order>::iterator iter;
+        bool active = false;
+        Side side = Side::BUY;
+        int64_t price = 0;
+        std::list<Order>::iterator iter{};
     };
-    std::unordered_map<uint64_t, OrderLocation> order_lookup_;
+
+    // Flat O(1) direct-indexed array instead of heap-allocating std::unordered_map
+    std::vector<OrderLocation> order_lookup_;
+    size_t active_count_ = 0;
     bool verbose_;
+
+    void ensureCapacity(uint64_t id) {
+        if (id >= order_lookup_.size()) {
+            order_lookup_.resize(static_cast<size_t>(id) * 2 + 1);
+        }
+    }
 
     template <typename BookMap, typename CanMatchFn>
     void matchAgainstBook(uint64_t incoming_id, Side incoming_side, OrderType type,
@@ -57,7 +67,8 @@ private:
                 resting.quantity -= trade_qty;
 
                 if (resting.quantity == 0) {
-                    order_lookup_.erase(resting.id);
+                    order_lookup_[resting.id].active = false;
+                    --active_count_;
                     orders_at_price.pop_front();
                 }
             }
@@ -74,15 +85,19 @@ private:
         Order order{id, side, type, price, qty};
         auto& level_list = same_book[price];
         level_list.push_back(order);
-        order_lookup_[id] = {side, price, std::prev(level_list.end())};
+        order_lookup_[id] = {true, side, price, std::prev(level_list.end())};
+        ++active_count_;
     }
 
 public:
-    explicit OrderBook(bool verbose = true) : verbose_(verbose) {}
+    explicit OrderBook(bool verbose = true, size_t initial_capacity = 200'000)
+        : order_lookup_(initial_capacity), verbose_(verbose) {}
 
     void addOrder(uint64_t id, Side side, int64_t price, uint32_t qty,
                   OrderType type = OrderType::LIMIT) {
-        if (qty == 0 || order_lookup_.count(id)) return;
+        if (qty == 0) return;
+        ensureCapacity(id);
+        if (order_lookup_[id].active) return;
 
         if (side == Side::BUY) {
             matchAgainstBook(id, side, type, qty, asks_,
@@ -110,33 +125,32 @@ public:
     }
 
     bool cancelOrder(uint64_t id) {
-        auto it = order_lookup_.find(id);
-        if (it == order_lookup_.end()) return false;
+        if (id >= order_lookup_.size() || !order_lookup_[id].active) return false;
 
-        auto [side, price, list_iter] = it->second;
-        if (side == Side::BUY) {
-            auto& level_list = bids_[price];
-            level_list.erase(list_iter);
-            if (level_list.empty()) bids_.erase(price);
+        auto& loc = order_lookup_[id];
+        if (loc.side == Side::BUY) {
+            auto& level_list = bids_[loc.price];
+            level_list.erase(loc.iter);
+            if (level_list.empty()) bids_.erase(loc.price);
         } else {
-            auto& level_list = asks_[price];
-            level_list.erase(list_iter);
-            if (level_list.empty()) asks_.erase(price);
+            auto& level_list = asks_[loc.price];
+            level_list.erase(loc.iter);
+            if (level_list.empty()) asks_.erase(loc.price);
         }
-        order_lookup_.erase(it);
+        loc.active = false;
+        --active_count_;
         return true;
     }
 
     bool modifyOrder(uint64_t id, int64_t new_price, uint32_t new_qty) {
         if (new_qty == 0) return cancelOrder(id);
+        if (id >= order_lookup_.size() || !order_lookup_[id].active) return false;
 
-        auto it = order_lookup_.find(id);
-        if (it == order_lookup_.end()) return false;
+        auto& loc = order_lookup_[id];
+        Side side = loc.side;
 
-        auto [side, old_price, list_iter] = it->second;
-
-        if (new_price == old_price && new_qty <= list_iter->quantity) {
-            list_iter->quantity = new_qty;
+        if (new_price == loc.price && new_qty <= loc.iter->quantity) {
+            loc.iter->quantity = new_qty;
             return true;
         }
 
@@ -145,7 +159,7 @@ public:
         return true;
     }
 
-    size_t activeOrderCount() const { return order_lookup_.size(); }
+    size_t activeOrderCount() const { return active_count_; }
 
     void printTopLevels(size_t depth = 5) const {
         std::cout << "--- TOP ASKS (Lowest First) ---\n";
