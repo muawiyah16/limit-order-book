@@ -1,8 +1,9 @@
-#include <iostream>
-#include <map>
-#include <list>
-#include <unordered_map>
+#include <algorithm>
 #include <cstdint>
+#include <iostream>
+#include <list>
+#include <map>
+#include <unordered_map>
 
 enum class Side { BUY, SELL };
 
@@ -30,17 +31,78 @@ private:
 
 public:
     void addOrder(uint64_t id, Side side, int64_t price, uint32_t qty) {
-        if (order_lookup_.count(id)) return; // Duplicate ID guard
+        if (qty == 0 || order_lookup_.count(id)) return; // Guard zero qty & duplicate IDs
 
-        Order order{id, side, price, qty};
         if (side == Side::BUY) {
-            auto& level_list = bids_[price];
-            level_list.push_back(order);
-            order_lookup_[id] = {side, price, std::prev(level_list.end())};
+            // Match against lowest asks first
+            while (qty > 0 && !asks_.empty()) {
+                auto best_ask_it = asks_.begin();
+                int64_t ask_price = best_ask_it->first;
+                if (price < ask_price) break; // No more matching prices
+
+                auto& orders_at_price = best_ask_it->second;
+                while (qty > 0 && !orders_at_price.empty()) {
+                    Order& resting = orders_at_price.front();
+                    uint32_t trade_qty = std::min(qty, resting.quantity);
+
+                    std::cout << "[TRADE] Buy #" << id << " matched Sell #" << resting.id
+                              << " | Price: " << ask_price << " | Qty: " << trade_qty << "\n";
+
+                    qty -= trade_qty;
+                    resting.quantity -= trade_qty;
+
+                    if (resting.quantity == 0) {
+                        order_lookup_.erase(resting.id);
+                        orders_at_price.pop_front();
+                    }
+                }
+                if (orders_at_price.empty()) {
+                    asks_.erase(best_ask_it);
+                }
+            }
+
+            // Rest any remaining quantity on the bid book
+            if (qty > 0) {
+                Order order{id, side, price, qty};
+                auto& level_list = bids_[price];
+                level_list.push_back(order);
+                order_lookup_[id] = {side, price, std::prev(level_list.end())};
+            }
         } else {
-            auto& level_list = asks_[price];
-            level_list.push_back(order);
-            order_lookup_[id] = {side, price, std::prev(level_list.end())};
+            // Match against highest bids first
+            while (qty > 0 && !bids_.empty()) {
+                auto best_bid_it = bids_.begin();
+                int64_t bid_price = best_bid_it->first;
+                if (price > bid_price) break; // No more matching prices
+
+                auto& orders_at_price = best_bid_it->second;
+                while (qty > 0 && !orders_at_price.empty()) {
+                    Order& resting = orders_at_price.front();
+                    uint32_t trade_qty = std::min(qty, resting.quantity);
+
+                    std::cout << "[TRADE] Sell #" << id << " matched Buy #" << resting.id
+                              << " | Price: " << bid_price << " | Qty: " << trade_qty << "\n";
+
+                    qty -= trade_qty;
+                    resting.quantity -= trade_qty;
+
+                    if (resting.quantity == 0) {
+                        order_lookup_.erase(resting.id);
+                        orders_at_price.pop_front();
+                    }
+                }
+                if (orders_at_price.empty()) {
+                    bids_.erase(best_bid_it);
+                }
+            }
+
+            // Rest any remaining quantity on the ask book
+            if (qty > 0) {
+                Order order{id, side, price, qty};
+                auto& level_list = asks_[price];
+                level_list.push_back(order);
+                order_lookup_[id] = {side, price, std::prev(level_list.end())};
+            }
         }
     }
 
@@ -95,5 +157,10 @@ int main() {
     std::cout << "\nCanceling Order 2...\n";
     book.cancelOrder(2);
     book.printTopLevels();
+
+    std::cout << "\nAdding aggressive Buy Order 5 (Price: 10110, Qty: 20)...\n";
+    book.addOrder(5, Side::BUY, 10110, 20);
+    book.printTopLevels();
+
     return 0;
 }
