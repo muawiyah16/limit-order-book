@@ -6,11 +6,13 @@
 #include <unordered_map>
 
 enum class Side { BUY, SELL };
+enum class OrderType { LIMIT, MARKET };
 
 struct Order {
     uint64_t id;
     Side side;
-    int64_t price;     // Store price in paise/ticks (integer, never float/double!)
+    OrderType type;
+    int64_t price;     // Ignored for MARKET orders
     uint32_t quantity;
 };
 
@@ -30,7 +32,8 @@ private:
     std::unordered_map<uint64_t, OrderLocation> order_lookup_;
 
 public:
-    void addOrder(uint64_t id, Side side, int64_t price, uint32_t qty) {
+    void addOrder(uint64_t id, Side side, int64_t price, uint32_t qty,
+                  OrderType type = OrderType::LIMIT) {
         if (qty == 0 || order_lookup_.count(id)) return; // Guard zero qty & duplicate IDs
 
         if (side == Side::BUY) {
@@ -38,7 +41,9 @@ public:
             while (qty > 0 && !asks_.empty()) {
                 auto best_ask_it = asks_.begin();
                 int64_t ask_price = best_ask_it->first;
-                if (price < ask_price) break; // No more matching prices
+
+                // LIMIT orders stop if price doesn't cross; MARKET orders ignore price
+                if (type == OrderType::LIMIT && price < ask_price) break;
 
                 auto& orders_at_price = best_ask_it->second;
                 while (qty > 0 && !orders_at_price.empty()) {
@@ -61,19 +66,26 @@ public:
                 }
             }
 
-            // Rest any remaining quantity on the bid book
+            // Only LIMIT orders rest on the book; unfilled MARKET remainder is canceled
             if (qty > 0) {
-                Order order{id, side, price, qty};
-                auto& level_list = bids_[price];
-                level_list.push_back(order);
-                order_lookup_[id] = {side, price, std::prev(level_list.end())};
+                if (type == OrderType::LIMIT) {
+                    Order order{id, side, type, price, qty};
+                    auto& level_list = bids_[price];
+                    level_list.push_back(order);
+                    order_lookup_[id] = {side, price, std::prev(level_list.end())};
+                } else {
+                    std::cout << "[CANCEL] Unfilled Market Buy #" << id
+                              << " remainder canceled (Qty: " << qty << ")\n";
+                }
             }
         } else {
             // Match against highest bids first
             while (qty > 0 && !bids_.empty()) {
                 auto best_bid_it = bids_.begin();
                 int64_t bid_price = best_bid_it->first;
-                if (price > bid_price) break; // No more matching prices
+
+                // LIMIT orders stop if price doesn't cross; MARKET orders ignore price
+                if (type == OrderType::LIMIT && price > bid_price) break;
 
                 auto& orders_at_price = best_bid_it->second;
                 while (qty > 0 && !orders_at_price.empty()) {
@@ -96,12 +108,17 @@ public:
                 }
             }
 
-            // Rest any remaining quantity on the ask book
+            // Only LIMIT orders rest on the book; unfilled MARKET remainder is canceled
             if (qty > 0) {
-                Order order{id, side, price, qty};
-                auto& level_list = asks_[price];
-                level_list.push_back(order);
-                order_lookup_[id] = {side, price, std::prev(level_list.end())};
+                if (type == OrderType::LIMIT) {
+                    Order order{id, side, type, price, qty};
+                    auto& level_list = asks_[price];
+                    level_list.push_back(order);
+                    order_lookup_[id] = {side, price, std::prev(level_list.end())};
+                } else {
+                    std::cout << "[CANCEL] Unfilled Market Sell #" << id
+                              << " remainder canceled (Qty: " << qty << ")\n";
+                }
             }
         }
     }
@@ -121,6 +138,26 @@ public:
             if (level_list.empty()) asks_.erase(price);
         }
         order_lookup_.erase(it);
+        return true;
+    }
+
+    bool modifyOrder(uint64_t id, int64_t new_price, uint32_t new_qty) {
+        if (new_qty == 0) return cancelOrder(id);
+
+        auto it = order_lookup_.find(id);
+        if (it == order_lookup_.end()) return false;
+
+        auto [side, old_price, list_iter] = it->second;
+
+        // Rule 1: Reducing quantity at the SAME price preserves FIFO time priority
+        if (new_price == old_price && new_qty <= list_iter->quantity) {
+            list_iter->quantity = new_qty;
+            return true;
+        }
+
+        // Rule 2: Changing price or increasing quantity loses time priority (Cancel + Re-add)
+        cancelOrder(id);
+        addOrder(id, side, new_price, new_qty, OrderType::LIMIT);
         return true;
     }
 
@@ -152,14 +189,17 @@ int main() {
     book.addOrder(3, Side::SELL, 10100, 15);
     book.addOrder(4, Side::SELL, 10125, 30);
 
+    std::cout << "Initial Book:\n";
     book.printTopLevels();
 
-    std::cout << "\nCanceling Order 2...\n";
-    book.cancelOrder(2);
+    // Test 1: Modify Order 4 (reduce qty from 30 -> 20 at same price)
+    std::cout << "\nModifying Order 4 (Qty 30 -> 20 at 10125)...\n";
+    book.modifyOrder(4, 10125, 20);
     book.printTopLevels();
 
-    std::cout << "\nAdding aggressive Buy Order 5 (Price: 10110, Qty: 20)...\n";
-    book.addOrder(5, Side::BUY, 10110, 20);
+    // Test 2: Market Buy Order for 50 shares (eats 15 @ 10100 + 20 @ 10125, cancels 15 unfilled)
+    std::cout << "\nExecuting Market Buy Order 5 (Qty: 50)...\n";
+    book.addOrder(5, Side::BUY, 0, 50, OrderType::MARKET);
     book.printTopLevels();
 
     return 0;
